@@ -12,8 +12,8 @@ using IOReturn=uint32_t;
 constexpr IOReturn kIOReturnSuccess=0;
 constexpr unsigned kDataMax=131072;
 static UfsRootDiagnostics gRootDiagnostic;
-static uint8_t header[4096],entries[16384],manifest[4096];
-static uint64_t userdata=8;
+static uint8_t header[4096],entries[16384],manifest[4096],altManifest[4096];
+static uint64_t userdata=8,altPart=0;
 static unsigned reads;
 static bool failRead;
 static IOReturn hostRead4k(uint8_t,uint64_t lba,uint32_t blocks,void *out) {
@@ -21,6 +21,7 @@ static IOReturn hostRead4k(uint8_t,uint64_t lba,uint32_t blocks,void *out) {
   if(lba==1 && blocks==1) memcpy(out,header,4096);
   else if(lba==2 && blocks<=4) memcpy(out,entries,blocks*4096);
   else if(lba==userdata && blocks==1) memcpy(out,manifest,4096);
+  else if(altPart && lba==altPart && blocks==1) memcpy(out,altManifest,4096);
   else { assert(false); }
   return 0;
 }
@@ -34,7 +35,8 @@ static void checksums() {
 }
 static void fixture() {
   memset(header,0,sizeof(header)); memset(entries,0,sizeof(entries)); memset(manifest,0,sizeof(manifest));
-  reads=0; failRead=false; userdata=8;
+  memset(altManifest,0,sizeof(altManifest));
+  reads=0; failRead=false; userdata=8; altPart=0;
   memcpy(header,"EFI PART",8); put32(header+8,0x10000);put32(header+12,92);
   put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
   put64(header+72,2);put32(header+80,32);put32(header+84,128);
@@ -109,6 +111,102 @@ int main(int argc,char **argv) {
   for(unsigned i=0;i<2048;++i) {
     fixture(); unsigned at=(i*313)%4064;manifest[at]^=uint8_t(1+(i%255));checksums();
     RootLayout layout;const char *why=nullptr;(void)findRootLayout(&layout,&why);
+  }
+  // Dual-system partition selection ("unixnu") and fail-closed safety checks.
+  auto setPart=[](unsigned slot,uint64_t firstLba,uint64_t lastLba,const char *name){
+    uint8_t *e=entries+slot*128; memset(e,0,128);
+    e[0]=uint8_t(slot+1); e[16]=uint8_t(slot+2);
+    put64(e+32,firstLba); put64(e+40,lastLba);
+    for(size_t i=0;name[i] && i<36;++i) e[56+2*i]=static_cast<uint8_t>(name[i]);
+  };
+  {
+    // Dual-partition GPT: userdata holds Android F2FS/non-SHNGROOT bytes, unixnu holds valid SHNGROOT v2.
+    fixture();
+    put64(entries+40,200);
+    memset(manifest,0,sizeof(manifest));
+    manifest[1024]=0x10; manifest[1025]=0x20; manifest[1026]=0xf5; manifest[1027]=0xf2; // F2FS magic in userdata
+    setPart(1,201,506,"unixnu");
+    altPart=201;
+    memcpy(altManifest,"SHNGROOT",8); put32(altManifest+8,2); put32(altManifest+12,4); put64(altManifest+16,65536);
+    for(unsigned i=0;i<2;++i) {
+      uint8_t *e=altManifest+24+i*128; strcpy(reinterpret_cast<char *>(e),i?"SystemOS":"OS");
+      put64(e+32,4096+i*16384); put64(e+40,8192+512); put32(e+48,512); put32(e+52,1);
+    }
+    auto altObj=[](unsigned slot,const char *name,uint64_t offset,uint64_t size){
+      uint8_t *e=altManifest+24+slot*128; memset(e,0,128); strcpy(reinterpret_cast<char *>(e),name);
+      put64(e+32,offset); put64(e+40,size); put32(e+48,4096); put32(e+52,3);
+    };
+    altObj(2,"OS.vroot",40960,4064); altObj(3,"SystemOS.vroot",45056,8192);
+    SHA256(altManifest,4064,altManifest+4064);
+    put32(header+88,rootCrc32(entries,32*128)); put32(header+16,rootCrc32(header,92,true));
+    RootLayout layout; const char *why=nullptr;
+    assert(findRootLayout(&layout,&why,"unixnu"));
+    assert(layout.userdataFirst==201 && layout.userdataLast==506 && layout.manifestStatus==0);
+    assert(layout.windows==2 && layout.objects==2 && !strcmp(gRootDiagnostic.partition,"unixnu"));
+    // Default "userdata" still selects userdata (which has no SHNGROOT manifest -> manifestStatus==1).
+    assert(findRootLayout(&layout,&why) && layout.userdataFirst==8 && layout.userdataLast==200 && layout.manifestStatus==1);
+  }
+  {
+    // Fail-closed: requesting "unixnu" when only "userdata" exists MUST fail and never fall back to userdata.
+    fixture();
+    RootLayout layout; const char *why=nullptr;
+    assert(!findRootLayout(&layout,&why,"unixnu") && layout.windows==0 && reads==2);
+  }
+  {
+    // Prefix-collision and UTF-16LE high-byte rejection.
+    fixture(); setPart(1,201,506,"unixnu2"); put64(entries+40,200); checksums();
+    RootLayout layout; const char *why=nullptr;
+    assert(!findRootLayout(&layout,&why,"unixnu"));
+    fixture(); setPart(1,201,506,"unixnu"); put64(entries+40,200);
+    entries[128+56+2*6]=0; entries[128+57+2*6]=1; // U+0100 after "unixnu"
+    checksums();
+    assert(!findRootLayout(&layout,&why,"unixnu"));
+    fixture(); setPart(1,201,506,"unixn"); put64(entries+40,200); checksums();
+    assert(!findRootLayout(&layout,&why,"unixnu"));
+  }
+  {
+    // Duplicate "unixnu" partition rejection.
+    fixture(); put64(entries+40,100);
+    setPart(1,101,250,"unixnu"); setPart(2,251,506,"unixnu"); checksums();
+    RootLayout layout; const char *why=nullptr;
+    assert(!findRootLayout(&layout,&why,"unixnu"));
+  }
+  {
+    // Exact 36-character GPT partition name (maximum length, no trailing NUL in GPT entry).
+    fixture(); put64(entries+40,200);
+    const char *maxName="unixnu_0123456789_0123456789_0123456";
+    assert(strlen(maxName)==36);
+    setPart(1,201,506,maxName); altPart=201; memcpy(altManifest,manifest,4096); checksums();
+    RootLayout layout; const char *why=nullptr;
+    assert(findRootLayout(&layout,&why,maxName) && layout.userdataFirst==201 && layout.manifestStatus==0);
+  }
+  {
+    // Invalid partition names fail closed before any GPT read.
+    fixture(); RootLayout layout; const char *why=nullptr;
+    assert(!findRootLayout(&layout,&why,nullptr) && reads==0);
+    assert(!findRootLayout(&layout,&why,"") && reads==0);
+    assert(!findRootLayout(&layout,&why,"unixnu\n") && reads==0);
+    assert(!findRootLayout(&layout,&why,"unixnu\x80") && reads==0);
+    assert(!findRootLayout(&layout,&why,"unixnu_0123456789_0123456789_01234567") && reads==0); // 37 chars
+  }
+  {
+    // Exact sheng 120 GiB dual-system geometry check (userdata 3094592..32549631, unixnu 32549632..64006911).
+    fixture();
+    put64(header+32,64007167ULL); put64(header+40,6ULL); put64(header+48,64007162ULL);
+    userdata=3094592ULL; put64(entries+32,userdata); put64(entries+40,32549631ULL);
+    altPart=32549632ULL; setPart(1,altPart,64006911ULL,"unixnu");
+    memcpy(altManifest,manifest,4096);
+    put64(altManifest+16,17616076800ULL); // ~16.4 GiB macOS root image fits inside 120 GiB unixnu
+    SHA256(altManifest,4064,altManifest+4064);
+    put32(header+88,rootCrc32(entries,32*128)); put32(header+16,rootCrc32(header,92,true));
+    RootLayout layout; const char *why=nullptr;
+    assert(findRootLayout(&layout,&why,"unixnu") && layout.manifestStatus==0);
+    assert(layout.userdataFirst==32549632ULL && layout.userdataLast==64006911ULL);
+    assert((layout.userdataLast-layout.userdataFirst+1)*4096ULL==128849018880ULL);
+    // Reject manifest imageBytes exceeding 120 GiB unixnu capacity by 1 block.
+    put64(altManifest+16,128849018880ULL+4096ULL);
+    SHA256(altManifest,4064,altManifest+4064);
+    assert(findRootLayout(&layout,&why,"unixnu") && layout.manifestStatus==4 && layout.windows==0);
   }
   if(argc==2) {
     fixture();std::ifstream f(argv[1],std::ios::binary);f.read(reinterpret_cast<char *>(manifest),4096);assert(f.gcount()==4096);

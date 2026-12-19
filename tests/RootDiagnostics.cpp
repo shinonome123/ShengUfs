@@ -43,6 +43,16 @@ int main(int argc, char **)
   formatUfsRootDiagnostics(passive,sizeof(passive),d,"cached values; not a new HW fault sample","UFS CACHED SNAPSHOT");
   assert(strstr(passive,"UFS CACHED SNAPSHOT:") == passive && !strstr(passive,"UFS ROOT FAILURE"));
   assert(strstr(passive,"far=8cb5e9000"));
+  assert(strstr(passive,"userdata=0..0"));
+  d.partition = "unixnu";
+  d.first = 0x1f0aa00ULL;
+  d.last = 0x3d0aaefULL;
+  char alt[2500];
+  int altLen = formatUfsRootDiagnostics(alt,sizeof(alt),d,"no root manifest");
+  assert(altLen > 0 && altLen < 2000 && strstr(alt,"unixnu=1f0aa00..3d0aaef"));
+  d.partition = "userdata";
+  d.first = 0;
+  d.last = 0;
   // Every truncation boundary, including zero and a one-byte destination.
   for (size_t size = 0; size <= sizeof(full); ++size) {
     unsigned char storage[2502];

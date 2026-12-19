@@ -56,12 +56,34 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
-static bool findRootLayout (RootLayout *layout, const char **why)
+// Find the named partition (default "userdata") in LUN 0's primary GPT (4096-byte sectors),
+// then read the manifest at its first block. Read-only. Returns false if the GPT is unusable
+// or the requested partition is missing or duplicated; never falls back to another partition.
+static bool findRootLayout (RootLayout *layout, const char **why, const char *partitionName = "userdata")
 {
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
+  if (!partitionName || !partitionName[0]) {
+    gRootDiagnostic.partition = "invalid";
+    *why = "invalid root partition name";
+    return false;
+  }
+  size_t wantedLen = 0;
+  while (wantedLen < 36 && partitionName[wantedLen] != '\0') {
+    const uint8_t ch = static_cast<uint8_t> (partitionName[wantedLen]);
+    if (ch < 0x20 || ch > 0x7e) {
+      gRootDiagnostic.partition = "invalid";
+      *why = "invalid root partition name";
+      return false;
+    }
+    ++wantedLen;
+  }
+  if (partitionName[wantedLen] != '\0') {
+    gRootDiagnostic.partition = "invalid";
+    *why = "root partition name too long";
+    return false;
+  }
+  gRootDiagnostic.partition = partitionName;
   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
     *why = "GPT header read";
     return false;
@@ -105,7 +127,6 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT entries CRC";
     return false;
   }
-  static const char wanted[] = "userdata";
   bool found = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
@@ -123,15 +144,20 @@ static bool findRootLayout (RootLayout *layout, const char **why)
       }
     }
     bool match = true;
-    for (unsigned c = 0; c < sizeof (wanted); c++) {
-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+    for (size_t c = 0; c < wantedLen; ++c) {
+      if (entry[56 + 2 * c] != static_cast<uint8_t> (partitionName[c]) || entry[57 + 2 * c] != 0) {
         match = false;
         break;
       }
     }
+    if (match && wantedLen < 36) {
+      if (entry[56 + 2 * wantedLen] != 0 || entry[57 + 2 * wantedLen] != 0) {
+        match = false;
+      }
+    }
     if (match) {
       if (found) {
-        *why = "duplicate userdata partition";
+        *why = "duplicate root partition";
         return false;
       }
       layout->userdataFirst = le64 (entry + 32);
@@ -140,15 +166,15 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     }
   }
   if (!found || layout->userdataLast < layout->userdataFirst) {
-    *why = "no userdata partition";
+    *why = "no root partition";
     return false;
   }
   gRootDiagnostic.first = layout->userdataFirst;
   gRootDiagnostic.last = layout->userdataLast;
   gRootDiagnostic.stage = "root manifest";
-  // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
+  // First block of the partition: manifest if the root image was flashed, ext4/f2fs otherwise.
   if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
-    *why = "userdata first block read";
+    *why = "root partition first block read";
     return false;
   }
   layout->magic0 = le32 (gScratch);

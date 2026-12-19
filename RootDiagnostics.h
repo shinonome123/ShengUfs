@@ -3,6 +3,7 @@
 // No hardware access or decision about trust, transport or publication here.
 struct UfsRootDiagnostics {
   const char *stage = "not started";
+  const char *partition = "userdata";
   uint64_t dma = 0, list = 0, lba = 0, first = 0, last = 0;
   uint64_t windowBytes = 0, policyCount = 0, reads = 0, failures = 0;
   uint32_t cap = 0, version = 0, hcs = 0, hce = 0, doorbell = 0, interrupt = 0;
@@ -33,7 +34,7 @@ static inline int formatUfsRootDiagnostics(char *buffer, size_t capacity,
     "QUEUE rsr=%x ahit=%x polls=%u dbSeen=%x isSeen=%x isBefore=%x contiguous=%llx\n"
     "FAULT global=%x->%x syn=%x cb=%x->%x syn=%x far=%llx id2=%x cba2r=%x\n"
     "UIC pa=%08x dl=%08x net=%08x tr=%08x dme=%08x\n"
-    "GPT/read lba=%llx userdata=%llx..%llx magic=%08x %08x manifest=%u\n"
+    "GPT/read lba=%llx %s=%llx..%llx magic=%08x %08x manifest=%u\n"
     "WINDOWS found=%u prepared=%u published=%u bytes=%llx policies=%llu verify=%08x\n"
     "IO reads=%llu failures=%llu pubPhase=%u window=%u\n",
     title, reason, d.stage, d.result, d.cap, d.version, d.hcs, d.hce, d.doorbell, d.interrupt,
@@ -43,7 +44,8 @@ static inline int formatUfsRootDiagnostics(char *buffer, size_t capacity,
     d.runStop, d.ahit, d.polls, d.dbSeen, d.isSeen, d.isBefore, (unsigned long long)d.contiguous,
     d.gfsrBefore, d.gfsr, d.gsyn, d.fsrBefore, d.fsr, d.fsyn, (unsigned long long)d.far,
     d.smmuId2, d.cba2r, d.uic[0], d.uic[1], d.uic[2], d.uic[3], d.uic[4],
-    (unsigned long long)d.lba, (unsigned long long)d.first, (unsigned long long)d.last,
+    (unsigned long long)d.lba, (d.partition && d.partition[0]) ? d.partition : "userdata",
+    (unsigned long long)d.first, (unsigned long long)d.last,
     d.magic0, d.magic1, d.manifest, d.windows, d.prepared, d.published,
     (unsigned long long)d.windowBytes, (unsigned long long)d.policyCount, d.verify,
     (unsigned long long)d.reads, (unsigned long long)d.failures, d.publicationPhase, d.publicationWindow);
